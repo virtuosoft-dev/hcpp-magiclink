@@ -3,16 +3,25 @@
  * Extend the HestiaCP Pluginable object with our MagicLink object for
  * securing entire website domain from public view unless a magiclink
  * URL is first visited by the user's web browser.
- * 
+ *
+ * The gate is written into the plugin owned nginx include files that every
+ * Hestia web template already pulls into its server block (nginx.conf_* and
+ * nginx.ssl.conf_*). A server level "if" returns before location selection, so
+ * the gate protects any backend: proxy_pass (apache), fastcgi_pass (php-fpm)
+ * and static files served directly by nginx. No web domain configuration file
+ * is edited, so template changes can never break the domain config.
+ *
  * @author Virtuosoft/Stephen J. Carnam
  * @license AGPL-3.0, for other licensing options contact support@virtuosoft.com
  * @link https://github.com/virtuosoft-dev/hcpp-magiclink
- * 
+ *
  */
 
  if ( ! class_exists( 'MagicLink' ) ) {
     class MagicLink extends HCPP_Hooks {
         public $magiclink_folder = "/usr/local/hestia/data/hcpp/magiclink";
+        public $queue_file = "/tmp/magiclink_nginx_modified";
+        public $pending_rebuild = false;
 
         /**
          * Delete the magiclink file when the domain is deleted
@@ -154,6 +163,7 @@
                         document.addEventListener("DOMContentLoaded", function() {
                             const sslCheckbox = document.getElementById("v_ssl");
                             const magicLinkInput = document.getElementById("v-magiclink-url");
+                            if (!sslCheckbox || !magicLinkInput) { return; }
                             const updateMagicLinkProtocol = () => {
                                 if (sslCheckbox.checked) {
                                     magicLinkInput.value = magicLinkInput.value.replace(/^http:/, "https:");
@@ -172,8 +182,11 @@
             return $xpath;
         }
 
-        /** 
-         * Modify open website link to use magiclink 
+        /**
+         * Modify open website link to use magiclink
+         *
+         * Matches on the href only, so it does not depend on how the link's
+         * attributes are laid out or formatted by the template.
          */
         public function hcpp_list_web_html( $html ) {
             global $hcpp;
@@ -184,12 +197,16 @@
                 $user = $_SESSION["look"];
             }
             $links = $hcpp->run( "v-invoke-plugin magiclink_get $user json" );
+            if ( ! is_array( $links ) ) {
+                return $html;
+            }
 
             // Cycle through the links object
             foreach ( $links as $domain => $link ) {
-                $orig = '://' . $domain . '/" target="_blank"';
-                $magic = '://' . $domain . '/ml_' . $link . '" target="_blank"';
-                $html = str_replace($orig, $magic, $html);
+                $link = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $link );
+                if ( $link == '' ) continue;
+                $pattern = '~href="(https?://)' . preg_quote( $domain, '~' ) . '/"~i';
+                $html = preg_replace( $pattern, 'href="$1' . $domain . '/ml_' . $link . '"', $html );
             }
             return $html;
         }
@@ -202,7 +219,7 @@
             if ( ! isset( $_REQUEST['save'] ) ||  !isset( $_REQUEST['v-magiclink-url'] ) ) return $args;
             if ( $_REQUEST['save'] != 'save' ) return $args;
 
-            // Access session variablesariables
+            // Access session variables
             if (session_status() == PHP_SESSION_NONE) {
                 session_start();
             }
@@ -230,13 +247,164 @@
         }
 
         /**
-         * Reload nginx
+         * Test the nginx configuration, restore the given backups and keep the
+         * previous configuration running when the test fails.
+         *
+         * @param array $backup Map of file path => previous content (null when absent)
+         * @return bool True when nginx accepted the new configuration and was reloaded
          */
-        public function reload_nginx() {
+        public function reload_nginx( $backup = [] ) {
             global $hcpp;
+            exec( '/usr/sbin/nginx -t 2>&1', $output, $return_var );
+            if ( $return_var !== 0 ) {
+                $hcpp->log( "Magic Link: nginx configuration test failed, restoring previous files:\n" . implode( "\n", $output ) );
+                foreach ( $backup as $path => $content ) {
+                    if ( $content === null ) {
+                        if ( file_exists( $path ) ) unlink( $path );
+                    }else{
+                        file_put_contents( $path, $content );
+                    }
+                }
+                return false;
+            }
             $cmd = '/usr/bin/systemctl reload nginx';
             $cmd = $hcpp->do_action( 'magiclink_restart_proxy', $cmd );
             $hcpp->log( shell_exec( $cmd ) );
+            return true;
+        }
+
+        /**
+         * Build the nginx include file content for a domain
+         *
+         * Returns an empty string when the domain has no magic link, meaning
+         * the gate include files should be removed.
+         */
+        public function get_magiclink_conf( $username, $domain ) {
+            $magiclink_file = "{$this->magiclink_folder}/{$username}_{$domain}";
+            if ( ! file_exists( $magiclink_file ) ) return '';
+            $link = trim( file_get_contents( $magiclink_file ) );
+            if ( $link == '' ) return '';
+            $token = 'ml_' . $link;
+
+            // Whitelist the server's own addresses so loopback requests (WP-Cron,
+            // health checks, the panel itself) keep working while the site is private
+            $addrs = [ '127.0.0.1', '::1' ];
+            $conf_folder = "/home/{$username}/conf/web/{$domain}";
+            foreach ( [ 'nginx.conf', 'nginx.ssl.conf' ] as $conf_file ) {
+                if ( ! file_exists( "$conf_folder/$conf_file" ) ) continue;
+                if ( preg_match_all( '/^\s*listen\s+([0-9a-fA-F:.]+):\d+/m', file_get_contents( "$conf_folder/$conf_file" ), $matches ) ) {
+                    foreach ( $matches[1] as $ip ) {
+                        $addrs[] = $ip;
+                    }
+                }
+            }
+            $addrs = array_unique( $addrs );
+
+            $conf = "# begin magiclink - generated file, rewritten whenever the magic link changes\n";
+            $conf .= "set \$magiclink_ok 0;\n";
+            foreach ( $addrs as $ip ) {
+                $conf .= 'if ($remote_addr = "' . $ip . '") { set $magiclink_ok 1; }' . "\n";
+            }
+            $conf .= 'if ($http_cookie ~* "' . $token . '") { set $magiclink_ok 1; }' . "\n";
+            $conf .= 'if ($request_uri ~ "^/' . $token . '(\?|$)") { set $magiclink_ok 1; }' . "\n";
+            $conf .= "if (\$magiclink_ok = 0) { return 404; }\n";
+            $conf .= "\n";
+            $conf .= 'location = /' . $token . " {\n";
+            $conf .= '    add_header Set-Cookie "' . $token . '=1; Path=/; Domain=' . $domain . '; HttpOnly; SameSite=Lax";' . "\n";
+            $conf .= "    # only allow relative redirects, never off site\n";
+            $conf .= "    if (\$arg_redirect ~ \"^/\") { return 302 \$arg_redirect; }\n";
+            $conf .= "    return 302 /;\n";
+            $conf .= "}\n";
+            $conf .= "# end magiclink\n";
+            return $conf;
+        }
+
+        /**
+         * Remove nginx edits left behind by earlier versions of this plugin
+         *
+         * Earlier versions wrapped proxy_pass lines in the domain's own
+         * nginx.conf / nginx.ssl.conf. Those blocks break the nginx configuration
+         * on current Hestia templates and must be unwrapped.
+         */
+        public function strip_legacy_edits( $conf_folder ) {
+            global $hcpp;
+            foreach ( [ 'nginx.conf', 'nginx.ssl.conf', 'nginx.conf_nodeapp', 'nginx.ssl.conf_nodeapp' ] as $conf_file ) {
+                $path = "$conf_folder/$conf_file";
+                if ( ! file_exists( $path ) ) continue;
+                $content = file_get_contents( $path );
+                if ( strpos( $content, '# begin magiclink required' ) === false ) continue;
+
+                $new_lines = [];
+                $in_block = false;
+                foreach ( explode( "\n", $content ) as $line ) {
+                    if ( strpos( $line, '# begin magiclink required' ) !== false ) {
+                        $in_block = true;
+                        continue;
+                    }
+                    if ( strpos( $line, '# end magiclink required' ) !== false ) {
+                        $in_block = false;
+                        continue;
+                    }
+                    if ( $in_block ) {
+                        // Restore the wrapped proxy_pass line
+                        if ( strpos( $line, 'proxy_pass' ) !== false ) {
+                            $new_lines[] = $line;
+                        }
+                        continue;
+                    }
+                    $new_lines[] = $line;
+                }
+                file_put_contents( $path, implode( "\n", $new_lines ) );
+                $hcpp->log( "Magic Link: removed legacy edits from $path" );
+            }
+        }
+
+        /**
+         * Write (or remove) the plugin owned nginx include files for a domain
+         *
+         * @param array $backup Collects the previous file contents for rollback
+         * @return bool True when any file changed
+         */
+        public function write_magiclink_conf( $username, $domain, &$backup ) {
+            global $hcpp;
+            $conf_folder = "/home/{$username}/conf/web/{$domain}";
+            if ( ! is_dir( $conf_folder ) ) return false;
+
+            $conf = $this->get_magiclink_conf( $username, $domain );
+            $changed = false;
+            $files = [
+                'nginx.conf_magiclink' => 'nginx.conf',
+                'nginx.ssl.conf_magiclink' => 'nginx.ssl.conf'
+            ];
+            foreach ( $files as $file => $conf_file ) {
+                $path = "$conf_folder/$file";
+                $main = "$conf_folder/$conf_file";
+                $backup[$path] = file_exists( $path ) ? file_get_contents( $path ) : null;
+
+                if ( $conf == '' ) {
+                    if ( file_exists( $path ) ) {
+                        unlink( $path );
+                        $changed = true;
+                    }
+                    continue;
+                }
+
+                // The template has to pull in nginx.conf_* / nginx.ssl.conf_* for the
+                // include to have any effect; warn instead of silently doing nothing
+                $glob = str_replace( 'magiclink', '*', $file );
+                if ( ! file_exists( $main ) || strpos( file_get_contents( $main ), $glob ) === false ) {
+                    $hcpp->log( "Magic Link: $main does not include $glob, skipping $domain" );
+                    unset( $backup[$path] );
+                    continue;
+                }
+
+                file_put_contents( $path, $conf );
+                chmod( $path, 0644 );
+                chown( $path, 'root' );
+                chgrp( $path, 'root' );
+                $changed = true;
+            }
+            return $changed;
         }
 
         /**
@@ -253,23 +421,27 @@
                 if ( isset( $args[2] ) ) {
                     $domain = preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[2] ); // Allow periods in domain
                 }
-    
+                $magiclink = null;
+                if ( isset( $args[3] ) ) {
+                    $magiclink = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[3] ); // Sanitized magiclink
+                }
+
+                if ( ! isset( $username ) || ! isset( $domain ) || $username == '' || $domain == '' ) {
+                    return $args;
+                }
+
                 if ( !file_exists( $this->magiclink_folder ) ) {
                     mkdir( $this->magiclink_folder, 0700, true );
                 }
                 $magiclink_file = "{$this->magiclink_folder}/{$username}_{$domain}";
-                if ( isset( $args[3] ) ) {
-                    $magiclink = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[3] ); // Sanitized magiclink
-                }
-                $nginx_conf_folder = "/home/{$username}/conf/web/{$domain}";
-                if ( is_null( $magiclink ) ) {
+                if ( $magiclink === null || $magiclink == '' ) {
                     if ( file_exists( $magiclink_file ) ) {
                         unlink( $magiclink_file );
                     }
                 }else{
                     file_put_contents( $magiclink_file, $magiclink );
-                    chown( $magiclink_file, $username );
-                    chgrp( $magiclink_file, $username );
+                    chown( $magiclink_file, 'root' );
+                    chgrp( $magiclink_file, 'root' );
                     chmod( $magiclink_file, 0600 );
                 }
                 $this->queue_magiclink_edits( $username, $domain );
@@ -286,7 +458,7 @@
                 if ( isset( $args[2] ) ) {
                     $domain = preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[2] ); // Allow periods in domain
                 }
-    
+
                 if ( !file_exists( $this->magiclink_folder ) ) {
                     mkdir( $this->magiclink_folder, 0700, true );
                 }
@@ -319,148 +491,38 @@
 
             // Process magiclink edits and reload nginx
             if ( $args[0] == 'magiclink_debounce' ) {
-                $lines = file( "/tmp/magiclink_nginx_modified" );
-                unlink( "/tmp/magiclink_nginx_modified" );
-    
-                // Remove any duplicate lines
-                $lines = array_unique( $lines );
+                if ( ! file_exists( $this->queue_file ) ) {
+                    return $args;
+                }
+                $lines = file( $this->queue_file );
+                unlink( $this->queue_file );
+
+                $seen = [];
+                $backup = [];
+                $changed = false;
                 foreach( $lines as $line ) {
-                    $line = explode( ' ', $line );
-                    $user = trim( $line[0] );
-                    $domain = trim( $line[1] );
+                    $line = preg_split( '/\s+/', trim( $line ) );
+                    if ( count( $line ) < 2 ) continue;
+                    $user = preg_replace( "/[^a-zA-Z0-9-_]+/", "", trim( $line[0] ) );
+                    $domain = preg_replace( "/[^a-zA-Z0-9-_.]+/", "", trim( $line[1] ) );
+                    if ( $user == '' || $domain == '' ) continue;
+                    if ( isset( $seen["$user $domain"] ) ) continue;
+                    $seen["$user $domain"] = true;
+
                     $conf_folder = "/home/$user/conf/web/$domain";
-                    $magiclink_file = "{$this->magiclink_folder}/{$user}_{$domain}";
-                    $link = '';
-                    if ( file_exists( $magiclink_file ) ) {
-                        $link = file_get_contents( $magiclink_file );
-                    }
-                    $conf_files = ['nginx.conf', 'nginx.ssl.conf', 'nginx.conf_nodeapp', 'nginx.ssl.conf_nodeapp'];
+                    if ( ! is_dir( $conf_folder ) ) continue;
 
-                    // Check each conf file for proxy_pass
-                    $edited = false;
-                    foreach( $conf_files as $conf_file ) {
-                        if ( file_exists( "$conf_folder/$conf_file" ) ) {
-                            $content = file_get_contents( "$conf_folder/$conf_file" );
-                            if ( strpos( $content, 'proxy_pass' ) !== false ) {
-                                if ( $link !== '' ) {
-
-                                    // Skip if magiclink edits are already present
-                                    if ( strpos( $content, '# begin magiclink required') === false ) {
-
-                                        // Wrap proxy_pass lines with location and if cookie block
-                                        $hcpp->log( "Modifying $conf_folder/$conf_file" );
-                                        $lines = explode( "\n", $content );
-                                        $new_lines = [];
-                                        $cookie = 'ml_' . $link;
-                                        foreach ( $lines as $line ) {
-
-                                            // Check for proxy_pass line
-                                            if ( strpos( $line, 'proxy_pass' ) === false ) {
-                                                $new_lines[] = $line;
-                                            }else{
-
-                                                // Check for location @fallback block in prior line
-                                                if ( strpos( $new_lines[count($new_lines)-1], 'location @fallback' ) !== false ) {
-                                                    $new_lines[] = $line;
-                                                }else{
-
-                                                    // Wrap proxy_pass line with location and if cookie block
-                                                    $new_lines[] = "		# begin magiclink required";
-                                                    $new_lines[] = "		location ~* ^.* {";
-                                                    $new_lines[] = "            if (\$http_cookie ~* \"{$cookie}\") {";
-                                                    $new_lines[] = $line;
-                                                    $new_lines[] = "            }";
-                                                    $new_lines[] = "        }";
-                                                    $new_lines[] = "        # end magiclink required";
-                                                }
-                                            }
-                                        }
-                                        $content = implode( "\n", $new_lines );
-                                        file_put_contents( "$conf_folder/$conf_file", $content );
-                                        $edited = true;
-                                    }
-                                }else{
-                                    // Skip if magiclink edits are not present
-                                    if ( strpos( $content, '# begin magiclink required') !== false ) {
-
-                                        // Remove existing location and if cookie block to proxy_pass lines
-                                        $hcpp->log( "Modifying $conf_folder/$conf_file" );
-                                        $lines = explode( "\n", $content );
-                                        $new_lines = [];
-                                        $in_block = false;
-                                        foreach ( $lines as $line ) {
-
-                                            // Check for begining and end of magiclink block
-                                            if ( strpos( $line, '# begin magiclink required' ) !== false ) {
-                                                $in_block = true;
-                                            }
-                                            if ( strpos( $line, '# end magiclink required' ) !== false ) {
-                                                $in_block = false;
-                                                continue;
-                                            }
-
-                                            // Skip magiclink block
-                                            if ( !$in_block ) {
-                                                $new_lines[] = $line;
-                                            }
-
-                                            // Restore proxy_pass line
-                                            if ( strpos( $line, 'proxy_pass' ) !== false && $in_block == true ) {
-                                                $new_lines[] = $line;              
-                                            }
-                                        }
-                                        $content = implode( "\n", $new_lines );
-                                        file_put_contents( "$conf_folder/$conf_file", $content );
-                                        $edited = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Update the magiclink cookie nginx conf and reload nginx
-                    if ( $edited ) {
-                        if ( $link !== '' ) {
-
-                            // Write out the magiclink cookie nginx conf
-                            $cookie_conf = [
-                                'location = /' . $cookie . ' {',
-                                '    add_header Set-Cookie "' . $cookie . '=1; Path=/; Domain=' . $domain . '; HttpOnly";',
-                                '    if ($arg_redirect) {',
-                                '        return 302 $arg_redirect;',
-                                '    }',
-                                '    return 302 /;',
-                                '}'
-                            ];
-                            file_put_contents( "$conf_folder/nginx.conf_magiclink", implode( "\n", $cookie_conf ) );
-                            if ( file_exists( "$conf_folder/nginx.ssl.conf" ) ) {
-                                file_put_contents( "$conf_folder/nginx.ssl.conf_magiclink", implode( "\n", $cookie_conf ) );
-                            }
-                        }else{
-
-                            // Remove the magiclink cookie nginx conf
-                            if ( file_exists( "$conf_folder/nginx.conf_magiclink" ) ) {
-                                unlink( "$conf_folder/nginx.conf_magiclink" );
-                            }
-                            if ( file_exists( "$conf_folder/nginx.ssl.conf_magiclink" ) ) {
-                                unlink( "$conf_folder/nginx.ssl.conf_magiclink" );
-                            }
-                        }
-                        $this->reload_nginx();
+                    // Clean up edits from earlier plugin versions, then write our includes
+                    $this->strip_legacy_edits( $conf_folder );
+                    if ( $this->write_magiclink_conf( $user, $domain, $backup ) ) {
+                        $changed = true;
                     }
                 }
-            }
-            return $args;
-        }
 
-        /**
-         * Rebuild magiclink edits on the web domain too
-         */
-        public function v_rebuild_web_domain( $args ) {
-            global $hcpp;
-            $username = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[0] ); // Sanitized username
-            $domain = preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[1] ); // Allow periods in domain
-            $this->queue_magiclink_edits( $username, $domain );
+                if ( $changed ) {
+                    $this->reload_nginx( $backup );
+                }
+            }
             return $args;
         }
 
@@ -468,31 +530,61 @@
          * Queue the magiclink edits
          */
         public function queue_magiclink_edits( $username, $domain ) {
-            if ( file_exists( "/tmp/magiclink_nginx_modified" ) ) {
-                $content = file_get_contents( "/tmp/magiclink_nginx_modified" );
-                if ( strpos( $content, "$username $domain" ) === false ) {
-                    file_put_contents( "/tmp/magiclink_nginx_modified", "$username $domain\n" );
-                }
-            }else{
-                file_put_contents("/tmp/magiclink_nginx_modified", "$username $domain\n", FILE_APPEND);
+            $entry = "$username $domain\n";
+            $content = file_exists( $this->queue_file ) ? file_get_contents( $this->queue_file ) : '';
+            if ( strpos( $content, "$username $domain" ) === false ) {
+                file_put_contents( $this->queue_file, $entry, FILE_APPEND );
             }
+        }
+
+        /**
+         * Rewrite the magiclink nginx includes on the web domain too
+         *
+         * Hestia rebuilds (and wipes) the domain's conf folder on certificate
+         * renewals, template changes and IP changes, so the include files have to
+         * be re-applied after the command finished (v_rebuild_web_domain_output).
+         */
+        public function v_rebuild_web_domain( $args ) {
+            $username = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[0] ); // Sanitized username
+            $domain = preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[1] ); // Allow periods in domain
+            if ( $username != '' && $domain != '' ) {
+                $this->queue_magiclink_edits( $username, $domain );
+                $this->pending_rebuild = true;
+            }
+            return $args;
+        }
+
+        /**
+         * After a domain rebuild, apply the queued magiclink edits
+         */
+        public function v_rebuild_web_domain_output( $output ) {
+            if ( $this->pending_rebuild ) {
+                $this->pending_rebuild = false;
+                $this->start_debounce();
+            }
+            return $output;
+        }
+
+        /**
+         * Spawn the debounce script, which applies queued edits and reloads nginx
+         */
+        public function start_debounce() {
+            global $hcpp;
+            if ( ! file_exists( $this->queue_file ) ) return;
+            $cmd = "nohup " . __DIR__ . "/magiclink_debounce.sh > /dev/null 2>&1 &";
+            $hcpp->log( $cmd );
+            $hcpp->log( shell_exec( $cmd ) );
         }
 
         /**
          * Debounce requests for magiclink edits and reloading nginx
          */
         public function v_restart_web( $args ) {
-            global $hcpp;
-            $cmd = "nohup " . __DIR__ . "/magiclink_debounce.sh > /dev/null 2>&1 &";
-            $hcpp->log( $cmd );
-            $hcpp->log( shell_exec( $cmd ) );
+            $this->start_debounce();
             return $args;
         }
         public function v_restart_proxy( $args ) {
-            global $hcpp;
-            $cmd = "nohup " . __DIR__ . "/magiclink_debounce.sh > /dev/null 2>&1 &";
-            $hcpp->log( $cmd );
-            $hcpp->log( shell_exec( $cmd ) );
+            $this->start_debounce();
             return $args;
         }
     }
