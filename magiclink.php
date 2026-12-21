@@ -162,6 +162,26 @@
                 if ($bodyNode) {
                     $script = $doc->createElement('script', '
                         function regenerateMagicLink() {
+                            let dialog = document.getElementById("v-magiclink-confirm");
+                            if (!dialog) {
+                                dialog = document.createElement("dialog");
+                                dialog.id = "v-magiclink-confirm";
+                                dialog.className = "modal";
+                                dialog.innerHTML =
+                                    "<h2 class=\"modal-title\">Regenerate Magic Link</h2>" +
+                                    "<p class=\"modal-message\">Regenerate a new unique magic link? Users with prior links will be immediately locked out.</p>" +
+                                    "<div class=\"modal-options\">" +
+                                    "<button type=\"button\" class=\"button\" id=\"v-magiclink-confirm-ok\">OK</button>" +
+                                    "<button type=\"button\" class=\"button button-secondary u-ml5\" id=\"v-magiclink-confirm-cancel\">Cancel</button>" +
+                                    "</div>";
+                                document.body.appendChild(dialog);
+                                dialog.querySelector("#v-magiclink-confirm-cancel").addEventListener("click", function() { dialog.close(); });
+                                dialog.querySelector("#v-magiclink-confirm-ok").addEventListener("click", function() { dialog.close(); regenerateMagicLinkNow(); });
+                            }
+                            dialog.showModal();
+                        }
+
+                        function regenerateMagicLinkNow() {
                             const input = document.getElementById("v-magiclink-url");
                             if (!input) { return; }
                             const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
