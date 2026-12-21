@@ -55,7 +55,7 @@
 
                 // Create the parent container div with x-data attribute
                 $parentDiv = $doc->createElement('div');
-                $parentDiv->setAttribute('x-data', '{ magicLinkEnabled: false }');
+                $parentDiv->setAttribute('x-data', '{ magicLinkEnabled: true }');
 
                 // Create the checkbox div
                 $checkboxDiv = $doc->createElement('div');
@@ -66,6 +66,7 @@
                 $checkboxInput->setAttribute('x-model', 'magicLinkEnabled');
                 $checkboxInput->setAttribute('class', 'form-check-input');
                 $checkboxInput->setAttribute('type', 'checkbox');
+                $checkboxInput->setAttribute('checked', 'checked');
                 $checkboxInput->setAttribute('name', 'v-magiclink-checkbox');
                 $checkboxInput->setAttribute('id', 'v-magiclink-checkbox');
 
@@ -136,7 +137,7 @@
                 $containerDiv->appendChild($innerDiv);
 
                 // Create the small text
-                $smallText = $doc->createElement('small', 'Note: click to copy to clipboard after saving form.');
+                $smallText = $doc->createElement('small', 'Note: click field to copy to clipboard. Append ?redirect=/subfolder to redirect to a specific page.');
 
                 // Append the small text to the container div
                 $containerDiv->appendChild($smallText);
