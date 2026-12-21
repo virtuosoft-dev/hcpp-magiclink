@@ -18,6 +18,8 @@ Magic Link will lock down an entire website domain and prevent any visitors from
 
 The `Require secret Magic Link to visit site` option is enabled by default for every web domain (for all users); untick it and save to turn Magic Link off for a domain.
 
+The `Enforce require secret Magic Link` option on the Edit User / Add User page is enabled by default for every user. While enabled, the `Require secret Magic Link to visit site` checkbox on the user's Edit Web Domain page is forced on and disabled, and saves always keep the magic link enabled. Untick it on the user page to let the user toggle the checkbox themselves.
+
 The Magic Link plugin will also change the open website icon to use the Magic Link URL on the `Web` listing screen for any sites that have Magic Link turned on. 
 
 > [!NOTE]

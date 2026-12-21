@@ -22,6 +22,149 @@
         public $magiclink_folder = "/usr/local/hestia/data/hcpp/magiclink";
         public $queue_file = "/tmp/magiclink_nginx_modified";
         public $pending_rebuild = false;
+        private $user_flag_processed = false;
+
+        /**
+         * Invoke one of our root commands and return the decoded JSON reply (or null)
+         */
+        public function invoke( $cmd, $args = [] ) {
+            global $hcpp;
+            $line = 'v-invoke-plugin ' . escapeshellarg( $cmd );
+            foreach ( $args as $a ) {
+                $line .= ' ' . escapeshellarg( (string) $a );
+            }
+            $out = $hcpp->run( $line );
+            if ( is_array( $out ) ) return $out;
+            $out = json_decode( trim( (string) $out ), true );
+            return is_array( $out ) ? $out : null;
+        }
+
+        public static function valid_username( $user ) {
+            return is_string( $user ) && preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user ) === 1;
+        }
+
+        /**
+         * Per-user state as root
+         */
+        public function get_user_state( $user ) {
+            if ( ! self::valid_username( $user ) ) return null;
+            return $this->invoke( 'magiclink_user_state', [ $user ] );
+        }
+
+        public function set_user_flag( $user, $enforce ) {
+            if ( ! self::valid_username( $user ) ) return null;
+            return $this->invoke( 'magiclink_user_set', [ $user, $enforce ? 'yes' : 'no' ] );
+        }
+
+        /**
+         * Enforced unless explicitly turned off for the user (default: enforced)
+         */
+        public function is_enforced( $user ) {
+            $state = $this->get_user_state( $user );
+            return ! ( is_array( $state ) && array_key_exists( 'enforce', $state ) && empty( $state['enforce'] ) );
+        }
+
+        private function is_admin_context() {
+            return isset( $_SESSION['userContext'] ) && $_SESSION['userContext'] === 'admin' && ! empty( $_SESSION['user'] );
+        }
+
+        private function valid_post_token() {
+            return isset( $_SESSION['token'], $_POST['token'] ) && is_string( $_POST['token'] )
+                && hash_equals( (string) $_SESSION['token'], $_POST['token'] );
+        }
+
+        private function edited_user() {
+            if ( $this->is_admin_context() && ! empty( $_SESSION['look'] ) ) {
+                return $_SESSION['look'];
+            }
+            return $_SESSION['user'] ?? '';
+        }
+
+        private function fragment( $xpath, $html ) {
+            $doc = $xpath->document;
+            $tmp = new DOMDocument();
+            libxml_use_internal_errors( true );
+            $tmp->loadHTML( '<?xml encoding="utf-8" ?><div>' . $html . '</div>', LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD );
+            libxml_clear_errors();
+            $frag = $doc->createDocumentFragment();
+            foreach ( $tmp->documentElement->childNodes as $child ) {
+                $frag->appendChild( $doc->importNode( $child, true ) );
+            }
+            return $frag;
+        }
+
+        private function insert_before( $xpath, $node, $html ) {
+            $node->parentNode->insertBefore( $this->fragment( $xpath, $html ), $node );
+        }
+
+        /**
+         * Edit user: persist the posted flag, then render the checkbox above Language
+         */
+        public function hcpp_edit_user_xpath( $xpath ) {
+            if ( ! $this->is_admin_context() ) return $xpath;
+            $this->process_edit_user_post();
+            $user = $this->edited_user();
+            $state = $this->get_user_state( $user );
+            if ( ! is_array( $state ) || empty( $state['exists'] ) ) return $xpath;
+            return $this->render_user_checkbox( $xpath, ! empty( $state['enforce'] ) );
+        }
+
+        /**
+         * Add user: on a successful add, persist the posted flag; render the checkbox above Language
+         */
+        public function hcpp_add_user_xpath( $xpath ) {
+            if ( ! $this->is_admin_context() ) return $xpath;
+            $checked = true;
+            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && $this->valid_post_token() ) {
+                $checked = ! empty( $_POST['magiclink_enforce'] );
+                $user = (string) ( $_POST['v_username'] ?? '' );
+                $added = $xpath->query( "//div[contains(@class,'inline-alert-success')]" )->length > 0;
+                if ( $added && ! empty( $_POST['magiclink_enforce_present'] ) && self::valid_username( $user ) ) {
+                    $this->set_user_flag( $user, $checked );
+                }
+                if ( $added ) $checked = true;
+            }
+            return $this->render_user_checkbox( $xpath, $checked );
+        }
+
+        /**
+         * Save the edit user page's checkbox once per request
+         */
+        public function process_edit_user_post() {
+            if ( $this->user_flag_processed ) return;
+            $this->user_flag_processed = true;
+            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || empty( $_POST['magiclink_enforce_present'] ) ) return;
+            if ( ! empty( $GLOBALS['read_only'] ) ) return;
+            if ( ! $this->is_admin_context() || ! $this->valid_post_token() ) return;
+            $user = $this->edited_user();
+            if ( $user === ( $_SESSION['ROOT_USER'] ?? '' ) && ( $_SESSION['user'] ?? '' ) !== $user ) return;
+            $state = $this->get_user_state( $user );
+            if ( ! is_array( $state ) || empty( $state['exists'] ) ) return;
+            $this->set_user_flag( $user, ! empty( $_POST['magiclink_enforce'] ) );
+        }
+
+        private function render_user_checkbox( $xpath, $checked ) {
+            $target = $xpath->query( "//select[@id='v_language']/parent::div" )->item(0);
+            if ( ! $target ) return $xpath;
+            $html = '<div class="form-check u-mb10" x-cloak x-show="!loginDisabled" id="magiclink-enforce">'
+                . '<input type="hidden" name="magiclink_enforce_present" value="1">'
+                . '<input class="form-check-input" type="checkbox" name="magiclink_enforce" id="magiclink_enforce" value="yes"'
+                . ( $checked ? ' checked' : '' ) . '>'
+                . '<label for="magiclink_enforce">Enforce require secret Magic Link</label>'
+                . '</div>';
+            $this->insert_before( $xpath, $target, $html );
+            return $xpath;
+        }
+
+        /**
+         * Clean up the per-user enforce flag when the user is deleted
+         */
+        public function v_delete_user( $args ) {
+            $user = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[0] ?? '' );
+            $flag = "{$this->magiclink_folder}/users/$user";
+            if ( $user != '' && file_exists( $flag ) ) unlink( $flag );
+            return $args;
+        }
 
         /**
          * Delete the magiclink file when the domain is deleted
@@ -47,6 +190,12 @@
          */
         public function hcpp_edit_web_xpath( $xpath ) {
             global $hcpp;
+
+            $user = $_SESSION["user"];
+            if ($_SESSION["look"] != "") {
+                $user = $_SESSION["look"];
+            }
+            $enforced = $this->is_enforced( $user );
 
             // Add "Enable private Magic Link" checkbox and "Magic Link URL" textbox
             $checkboxNode = $xpath->query('//div[@class="form-check u-mb10"][input[@id="v-redirect-checkbox"]]')->item(0);
@@ -84,9 +233,20 @@
                 // Append help icon to the label
                 $checkboxLabel->appendChild($helpIcon);
 
+                // Enforced users cannot turn the magic link off
+                if ( $enforced ) {
+                    $checkboxInput->setAttribute('disabled', 'disabled');
+                }
+
                 // Append checkbox input and label to the checkbox div
                 $checkboxDiv->appendChild($checkboxInput);
                 $checkboxDiv->appendChild($checkboxLabel);
+                if ( $enforced ) {
+                    $hint = $doc->createElement('small', ' Enforced by administrator');
+                    $hint->setAttribute('class', 'u-ml5');
+                    $hint->setAttribute('style', 'opacity:.7;');
+                    $checkboxDiv->appendChild($hint);
+                }
 
                 // Create the container div for Magic Link URL
                 $containerDiv = $doc->createElement('div');
@@ -279,7 +439,8 @@
             $domain = $_REQUEST['v_domain'];
             $domain = filter_var($domain, FILTER_SANITIZE_URL);
 
-            if ( isset( $_REQUEST['v-magiclink-checkbox'] ) && $_REQUEST['v-magiclink-checkbox'] == 'on' ) {
+            $enforced = $this->is_enforced( $user );
+            if ( $enforced || ( isset( $_REQUEST['v-magiclink-checkbox'] ) && $_REQUEST['v-magiclink-checkbox'] == 'on' ) ) {
                 $link = $_REQUEST['v-magiclink-url'];
                 $link = filter_var($link, FILTER_SANITIZE_URL);
                 $link = $hcpp->getRightMost( $link, '/ml_' );
@@ -489,6 +650,48 @@
                     chmod( $magiclink_file, 0600 );
                 }
                 $this->queue_magiclink_edits( $username, $domain );
+            }
+
+            // Read per-user enforce flag (default enforced)
+            if ( $args[0] == 'magiclink_user_state' ) {
+                $user = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
+                if ( $user == '' || ! preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user ) ) {
+                    echo json_encode( [ 'exists' => false, 'enforce' => true ] );
+                    return $args;
+                }
+                $exists = is_dir( "/usr/local/hestia/data/users/$user" );
+                $flag = "{$this->magiclink_folder}/users/$user";
+                $enforce = true;
+                if ( file_exists( $flag ) ) {
+                    $enforce = trim( file_get_contents( $flag ) ) !== '0';
+                }
+                echo json_encode( [ 'exists' => $exists, 'enforce' => $enforce ] );
+                return $args;
+            }
+
+            // Set per-user enforce flag
+            if ( $args[0] == 'magiclink_user_set' ) {
+                $user = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
+                $value = isset( $args[2] ) ? strtolower( trim( $args[2] ) ) : '';
+                if ( $user == '' || ! preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user )
+                    || ! is_dir( "/usr/local/hestia/data/users/$user" ) ) {
+                    echo json_encode( [ 'ok' => false ] );
+                    return $args;
+                }
+                if ( ! file_exists( $this->magiclink_folder ) ) {
+                    mkdir( $this->magiclink_folder, 0700, true );
+                }
+                $dir = "{$this->magiclink_folder}/users";
+                if ( ! file_exists( $dir ) ) {
+                    mkdir( $dir, 0700, true );
+                }
+                $flag = "$dir/$user";
+                file_put_contents( $flag, in_array( $value, [ '1', 'yes', 'true', 'on' ], true ) ? '1' : '0' );
+                chown( $flag, 'root' );
+                chgrp( $flag, 'root' );
+                chmod( $flag, 0600 );
+                echo json_encode( [ 'ok' => true ] );
+                return $args;
             }
 
             // Return magiclink file
