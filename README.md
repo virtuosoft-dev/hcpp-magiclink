@@ -21,7 +21,7 @@ The `Require secret Magic Link to visit site` option is enabled by default for e
 The Magic Link plugin will also change the open website icon to use the Magic Link URL on the `Web` listing screen for any sites that have Magic Link turned on. 
 
 > [!NOTE]
-> You must save the form to take effect. Magic Link will regenerate a unique URL (invalidating any prior URL) when you turn off and on the `Require secret MagicLink...` checkbox between saves. 
+> You must save the form to take effect. Magic Link will regenerate a unique URL (invalidating any prior URL) when you turn off and on the `Require secret MagicLink...` checkbox between saves. The `Regenerate` button next to the Magic Link URL generates a new URL and saves the form, immediately invalidating any prior link. 
 
 > [!TIP]
 > Magic Link supports redirects. You can append a `redirect` GET paramter to the Magic Link URL if you want to redirect to a specific subfolder or page on your website. The redirect must be a path on the same website (starting with `/`). For example, appending the string `?redirect=/about-us` to the Magic Link URL example from the screenshot:

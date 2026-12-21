@@ -129,9 +129,17 @@
                 }
                 $input->setAttribute( 'value', $link );
 
-                // Append label and input to the inner div
+                // Create the regenerate button
+                $regenButton = $doc->createElement('button', 'Regenerate');
+                $regenButton->setAttribute('type', 'button');
+                $regenButton->setAttribute('class', 'button button-secondary u-mt10');
+                $regenButton->setAttribute('id', 'v-magiclink-regenerate');
+                $regenButton->setAttribute('onclick', 'regenerateMagicLink()');
+
+                // Append label, input and regenerate button to the inner div
                 $innerDiv->appendChild($label);
                 $innerDiv->appendChild($input);
+                $innerDiv->appendChild($regenButton);
 
                 // Append the inner div to the container div
                 $containerDiv->appendChild($innerDiv);
@@ -153,6 +161,29 @@
                 $bodyNode = $xpath->query('//body')->item(0);
                 if ($bodyNode) {
                     $script = $doc->createElement('script', '
+                        function regenerateMagicLink() {
+                            const input = document.getElementById("v-magiclink-url");
+                            if (!input) { return; }
+                            const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                            const bytes = new Uint32Array(7);
+                            crypto.getRandomValues(bytes);
+                            let token = "";
+                            for (let i = 0; i < 7; i++) { token += chars[bytes[i] % chars.length]; }
+                            if (/\/ml_[^\/?]+/.test(input.value)) {
+                                input.value = input.value.replace(/\/ml_[^\/?]+/, "/ml_" + token);
+                            } else {
+                                input.value = input.value.replace(/\/?$/, "") + "/ml_" + token;
+                            }
+                            // Save the form so the new link takes effect and old links stop working
+                            const saveButton = document.querySelector("button[type=submit][form=main-form]");
+                            if (saveButton) {
+                                saveButton.click();
+                            } else {
+                                const form = document.getElementById("main-form");
+                                if (form) { form.submit(); }
+                            }
+                        }
+
                         function copyToClipboard(element) {
                             navigator.clipboard.writeText(element.value).then(function() {
                                 alert("Copied to clipboard: " + element.value);
