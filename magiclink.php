@@ -169,7 +169,7 @@
                                 dialog.className = "modal";
                                 dialog.innerHTML =
                                     "<h2 class=\"modal-title\">Regenerate Magic Link</h2>" +
-                                    "<p class=\"modal-message\">Regenerate a new unique magic link? Users with prior links will be immediately locked out.</p>" +
+                                    "<p class=\"modal-message\">Regenerating a new unique magic link will lock out users with prior links. Click OK to regenerate. Press save for changes to take effect.</p>" +
                                     "<div class=\"modal-options\">" +
                                     "<button type=\"button\" class=\"button\" id=\"v-magiclink-confirm-ok\">OK</button>" +
                                     "<button type=\"button\" class=\"button button-secondary u-ml5\" id=\"v-magiclink-confirm-cancel\">Cancel</button>" +
@@ -193,14 +193,6 @@
                                 input.value = input.value.replace(/\/ml_[^\/?]+/, "/ml_" + token);
                             } else {
                                 input.value = input.value.replace(/\/?$/, "") + "/ml_" + token;
-                            }
-                            // Save the form so the new link takes effect and old links stop working
-                            const saveButton = document.querySelector("button[type=submit][form=main-form]");
-                            if (saveButton) {
-                                saveButton.click();
-                            } else {
-                                const form = document.getElementById("main-form");
-                                if (form) { form.submit(); }
                             }
                         }
 
