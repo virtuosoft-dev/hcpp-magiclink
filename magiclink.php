@@ -137,7 +137,7 @@
                 $containerDiv->appendChild($innerDiv);
 
                 // Create the small text
-                $smallText = $doc->createElement('small', 'Note: click field to copy to clipboard. Append ?redirect=/subfolder to redirect to a specific page.');
+                $smallText = $doc->createElement('small', 'Note: click field to copy to clipboard. Append ?redirect=/page to redirect to a specific page.');
 
                 // Append the small text to the container div
                 $containerDiv->appendChild($smallText);
