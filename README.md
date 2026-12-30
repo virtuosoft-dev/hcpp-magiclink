@@ -2,12 +2,12 @@
 A plugin for Hestia Control Panel (via hestiacp-pluginable) that makes an entire website domain inaccessible until a magic link URL is first visited.
 
 ## Installation
-HCPP-MagicLink requires an Ubuntu or Debian based installation of [Hestia Control Panel](https://hestiacp.com) in addition to an installation of [HestiaCP-Pluginable](https://github.com/virtuosoft-dev/hestiacp-pluginable) (version 2.X or higher) to function; please ensure that you have first installed pluginable on your Hestia Control Panel before proceeding. Clone the latest release version (i.e. replace **v1.0.1** below with the latest release version) to the magiclink folder:
+HCPP-MagicLink requires an Ubuntu or Debian based installation of [Hestia Control Panel](https://hestiacp.com) in addition to an installation of [HestiaCP-Pluginable](https://github.com/virtuosoft-dev/hestiacp-pluginable) (version 2.X or higher) to function; please ensure that you have first installed pluginable on your Hestia Control Panel before proceeding. Clone the latest release version (i.e. replace **v1.1.0** below with the latest release version) to the magiclink folder:
 
 
 ```
 cd /usr/local/hestia/plugins
-sudo git clone --branch v1.0.1 https://github.com/virtuosoft-dev/hcpp-magiclink magiclink
+sudo git clone --branch v1.1.0 https://github.com/virtuosoft-dev/hcpp-magiclink magiclink
 ```
 
 ## Using MagicLink to Secure a Website Domain
@@ -16,7 +16,7 @@ Magic Link will lock down an entire website domain and prevent any visitors from
 <br><img src='screenshot1.png' width='100%'><br>
 <sub>Figure 1 - Magic Link URL</sub>
 
-The `Require secret Magic Link to visit site` option is enabled by default for every web domain; untick it and save to turn Magic Link off for a domain (when the user's package allows them to).
+The `Require secret Magic Link to visit site` option is enabled by default for every web domain; untick it and save to turn Magic Link off for a domain (when the user's package allows them to). The off state is remembered, so the checkbox stays unticked and the Magic Link URL field stays hidden after saving and refreshing.
 
 The `Enforce secret Magic Link` option is under the Web section of the Edit Package / Add Package page, below `Enforce WebScale domain user`, and is enabled (checked) by default for every package. While enabled for a user's package, the `Require secret Magic Link to visit site` checkbox on the user's Edit Web Domain page is forced on and disabled, and saves always keep the magic link enabled. Untick it for the package to allow users assigned that package to turn the magic link off in their domains. The setting is stored with the package's other limits in `/usr/local/hestia/data/packages/<package>.pkg` as `MAGICLINK_ENFORCE='yes'` (or `'no'`).
 
