@@ -268,6 +268,10 @@
                 unlink( "{$this->magiclink_folder}/{$username}_{$domain}" );
                 $hcpp->log( "Magic Link: {$this->magiclink_folder}/{$username}_{$domain} deleted" );
             }
+            $disabled = "{$this->magiclink_folder}/disabled/{$username}_{$domain}";
+            if ( file_exists( $disabled ) ) {
+                unlink( $disabled );
+            }
             return $args;
         }
 
@@ -282,6 +286,9 @@
                 $user = $_SESSION["look"];
             }
             $enforced = $this->is_enforced( $user );
+            $domain = isset( $_GET['domain'] ) ? filter_var( $_GET['domain'], FILTER_SANITIZE_URL ) : '';
+            $domain_state = $this->invoke( 'magiclink_domain_state', [ $user, $domain ] );
+            $enabled = $enforced || ! ( is_array( $domain_state ) && array_key_exists( 'enabled', $domain_state ) && empty( $domain_state['enabled'] ) );
 
             // Add "Enable private Magic Link" checkbox and "Magic Link URL" textbox
             $checkboxNode = $xpath->query('//div[@class="form-check u-mb10"][input[@id="v-redirect-checkbox"]]')->item(0);
@@ -290,7 +297,7 @@
 
                 // Create the parent container div with x-data attribute
                 $parentDiv = $doc->createElement('div');
-                $parentDiv->setAttribute('x-data', '{ magicLinkEnabled: true }');
+                $parentDiv->setAttribute('x-data', '{ magicLinkEnabled: ' . ( $enabled ? 'true' : 'false' ) . ' }');
 
                 // Create the checkbox div
                 $checkboxDiv = $doc->createElement('div');
@@ -301,7 +308,9 @@
                 $checkboxInput->setAttribute('x-model', 'magicLinkEnabled');
                 $checkboxInput->setAttribute('class', 'form-check-input');
                 $checkboxInput->setAttribute('type', 'checkbox');
-                $checkboxInput->setAttribute('checked', 'checked');
+                if ( $enabled ) {
+                    $checkboxInput->setAttribute('checked', 'checked');
+                }
                 $checkboxInput->setAttribute('name', 'v-magiclink-checkbox');
                 $checkboxInput->setAttribute('id', 'v-magiclink-checkbox');
 
@@ -371,7 +380,6 @@
                     $link = 'http://' . $domain . '/ml_' . $hcpp->random_chars( 7 );
                 }else{
                     $link = 'http://' . $domain . '/ml_' . $link;
-                    $parentDiv->setAttribute('x-data', '{ magicLinkEnabled: true }');
                 }
                 $input->setAttribute( 'value', $link );
 
@@ -532,7 +540,7 @@
                 $link = $hcpp->getRightMost( $link, '/ml_' );
                 $hcpp->run( "v-invoke-plugin magiclink_update $user $domain $link" );
             } else {
-                $hcpp->run( "v-invoke-plugin magiclink_update $user $domain" );
+                $hcpp->run( "v-invoke-plugin magiclink_disable $user $domain" );
             }
             return $args;
         }
@@ -725,6 +733,7 @@
                     mkdir( $this->magiclink_folder, 0700, true );
                 }
                 $magiclink_file = "{$this->magiclink_folder}/{$username}_{$domain}";
+                $disabled_file = "{$this->magiclink_folder}/disabled/{$username}_{$domain}";
                 if ( $magiclink === null || $magiclink == '' ) {
                     if ( file_exists( $magiclink_file ) ) {
                         unlink( $magiclink_file );
@@ -734,8 +743,55 @@
                     chown( $magiclink_file, 'root' );
                     chgrp( $magiclink_file, 'root' );
                     chmod( $magiclink_file, 0600 );
+                    if ( file_exists( $disabled_file ) ) {
+                        unlink( $disabled_file );
+                    }
                 }
                 $this->queue_magiclink_edits( $username, $domain );
+            }
+
+            // Explicitly turn Magic Link off for a domain (remembers the off choice for the checkbox)
+            if ( $args[0] == 'magiclink_disable' ) {
+                $username = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
+                $domain = isset( $args[2] ) ? preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[2] ) : '';
+                if ( $username == '' || $domain == '' ) {
+                    return $args;
+                }
+                if ( ! file_exists( $this->magiclink_folder ) ) {
+                    mkdir( $this->magiclink_folder, 0700, true );
+                }
+                $magiclink_file = "{$this->magiclink_folder}/{$username}_{$domain}";
+                if ( file_exists( $magiclink_file ) ) {
+                    unlink( $magiclink_file );
+                }
+                $disabled_dir = "{$this->magiclink_folder}/disabled";
+                if ( ! file_exists( $disabled_dir ) ) {
+                    mkdir( $disabled_dir, 0700, true );
+                }
+                $disabled_file = "$disabled_dir/{$username}_{$domain}";
+                file_put_contents( $disabled_file, '' );
+                chown( $disabled_file, 'root' );
+                chgrp( $disabled_file, 'root' );
+                chmod( $disabled_file, 0600 );
+                $this->queue_magiclink_edits( $username, $domain );
+            }
+
+            // Return whether Magic Link is enabled for a domain (default true; false when explicitly disabled)
+            if ( $args[0] == 'magiclink_domain_state' ) {
+                $username = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
+                $domain = isset( $args[2] ) ? preg_replace( "/[^a-zA-Z0-9-_.]+/", "", $args[2] ) : '';
+                if ( $username == '' || $domain == '' ) {
+                    echo json_encode( [ 'enabled' => true ] );
+                    return $args;
+                }
+                $disabled = "{$this->magiclink_folder}/disabled/{$username}_{$domain}";
+                $token = "{$this->magiclink_folder}/{$username}_{$domain}";
+                echo json_encode( [
+                    'enabled' => ! file_exists( $disabled ),
+                    'disabled' => file_exists( $disabled ),
+                    'has_link' => file_exists( $token ),
+                ] );
+                return $args;
             }
 
             // Read user enforcement from the user's HestiaCP package (default enforced)
