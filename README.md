@@ -16,9 +16,9 @@ Magic Link will lock down an entire website domain and prevent any visitors from
 <br><img src='screenshot1.png' width='100%'><br>
 <sub>Figure 1 - Magic Link URL</sub>
 
-The `Require secret Magic Link to visit site` option is enabled by default for every web domain (for all users); untick it and save to turn Magic Link off for a domain.
+The `Require secret Magic Link to visit site` option is enabled by default for every web domain; untick it and save to turn Magic Link off for a domain (when the user's package allows them to).
 
-The `Enforce require secret Magic Link` option on the Edit User / Add User page is enabled by default for every user. While enabled, the `Require secret Magic Link to visit site` checkbox on the user's Edit Web Domain page is forced on and disabled, and saves always keep the magic link enabled. Untick it on the user page to let the user toggle the checkbox themselves.
+The `Enforce secret Magic Link` option is under the Web section of the Edit Package / Add Package page, below `Enforce WebScale domain user`, and is enabled (checked) by default for every package. While enabled for a user's package, the `Require secret Magic Link to visit site` checkbox on the user's Edit Web Domain page is forced on and disabled, and saves always keep the magic link enabled. Untick it for the package to allow users assigned that package to turn the magic link off in their domains. The setting is stored with the package's other limits in `/usr/local/hestia/data/packages/<package>.pkg` as `MAGICLINK_ENFORCE='yes'` (or `'no'`).
 
 The Magic Link plugin will also change the open website icon to use the Magic Link URL on the `Web` listing screen for any sites that have Magic Link turned on. 
 

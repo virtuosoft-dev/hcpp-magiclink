@@ -22,7 +22,7 @@
         public $magiclink_folder = "/usr/local/hestia/data/hcpp/magiclink";
         public $queue_file = "/tmp/magiclink_nginx_modified";
         public $pending_rebuild = false;
-        private $user_flag_processed = false;
+        private $pending_package = null;
 
         /**
          * Invoke one of our root commands and return the decoded JSON reply (or null)
@@ -43,25 +43,73 @@
             return is_string( $user ) && preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user ) === 1;
         }
 
+        public static function valid_package_name( $package ) {
+            return is_string( $package ) && preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}[A-Za-z0-9]$/', $package ) === 1;
+        }
+
         /**
-         * Per-user state as root
+         * Per-user state as root (the user's package decides enforcement)
          */
         public function get_user_state( $user ) {
             if ( ! self::valid_username( $user ) ) return null;
             return $this->invoke( 'magiclink_user_state', [ $user ] );
         }
 
-        public function set_user_flag( $user, $enforce ) {
-            if ( ! self::valid_username( $user ) ) return null;
-            return $this->invoke( 'magiclink_user_set', [ $user, $enforce ? 'yes' : 'no' ] );
-        }
-
         /**
-         * Enforced unless explicitly turned off for the user (default: enforced)
+         * Enforced unless explicitly turned off for the user's package (default: enforced)
          */
         public function is_enforced( $user ) {
             $state = $this->get_user_state( $user );
             return ! ( is_array( $state ) && array_key_exists( 'enforce', $state ) && empty( $state['enforce'] ) );
+        }
+
+        protected function packages_dir() {
+            return '/usr/local/hestia/data/packages';
+        }
+
+        /**
+         * Read MAGICLINK_ENFORCE from the package file; missing key/package means enforced.
+         */
+        public function package_enforced( $package ) {
+            if ( ! self::valid_package_name( $package ) ) return true;
+            $file = $this->packages_dir() . '/' . $package . '.pkg';
+            if ( ! is_readable( $file ) ) return true;
+            $conf = @file_get_contents( $file );
+            if ( $conf === false ) return true;
+            if ( preg_match( "/^MAGICLINK_ENFORCE='?([^'\\r\\n]*)'?\\s*$/m", $conf, $m ) ) {
+                return strtolower( trim( $m[1] ) ) !== 'no';
+            }
+            return true;
+        }
+
+        /**
+         * Persist MAGICLINK_ENFORCE in the package file, preserving its other lines and permissions.
+         */
+        protected function set_package_enforced( $package, $enable ) {
+            if ( ! self::valid_package_name( $package ) ) return false;
+            $file = $this->packages_dir() . '/' . $package . '.pkg';
+            if ( ! is_file( $file ) || ! is_writable( $file ) ) return false;
+            $conf = @file_get_contents( $file );
+            if ( $conf === false ) return false;
+            $line = "MAGICLINK_ENFORCE='" . ( $enable ? 'yes' : 'no' ) . "'";
+            $count = 0;
+            $new = preg_replace( '/^MAGICLINK_ENFORCE=.*$/m', $line, $conf, 1, $count );
+            if ( ! $count ) $new = rtrim( $conf, "\r\n" ) . "\n" . $line . "\n";
+            if ( $new === $conf ) return true;
+            $mode = @fileperms( $file );
+            $mode = $mode === false ? 0644 : ( $mode & 0777 );
+            $tmp = $file . '.tmp.' . getmypid();
+            if ( @file_put_contents( $tmp, $new ) === false ) return false;
+            @chmod( $tmp, $mode );
+            if ( ! @rename( $tmp, $file ) ) {
+                @unlink( $tmp );
+                return false;
+            }
+            return true;
+        }
+
+        protected function is_root() {
+            return function_exists( 'posix_geteuid' ) && posix_geteuid() === 0;
         }
 
         private function is_admin_context() {
@@ -71,13 +119,6 @@
         private function valid_post_token() {
             return isset( $_SESSION['token'], $_POST['token'] ) && is_string( $_POST['token'] )
                 && hash_equals( (string) $_SESSION['token'], $_POST['token'] );
-        }
-
-        private function edited_user() {
-            if ( $this->is_admin_context() && ! empty( $_SESSION['look'] ) ) {
-                return $_SESSION['look'];
-            }
-            return $_SESSION['user'] ?? '';
         }
 
         private function fragment( $xpath, $html ) {
@@ -98,66 +139,111 @@
         }
 
         /**
-         * Edit user: persist the posted flag, then render the checkbox above Language
+         * Package screens: add "Enforce secret Magic Link" under the Web section, below
+         * WebScale's checkbox. Runs from hcpp_all_xpath so WebScale's edit/add package
+         * hooks have already inserted their checkbox.
          */
-        public function hcpp_edit_user_xpath( $xpath ) {
+        public function hcpp_all_xpath( $xpath ) {
             if ( ! $this->is_admin_context() ) return $xpath;
-            $this->process_edit_user_post();
-            $user = $this->edited_user();
-            $state = $this->get_user_state( $user );
-            if ( ! is_array( $state ) || empty( $state['exists'] ) ) return $xpath;
-            return $this->render_user_checkbox( $xpath, ! empty( $state['enforce'] ) );
-        }
+            $path = rtrim( (string) parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH ), '/' );
+            $is_edit = $path === '/edit/package';
+            $is_add = $path === '/add/package';
+            if ( ! $is_edit && ! $is_add ) return $xpath;
+            if ( $xpath->query( "//input[@id='magiclink_package_enforce']" )->length ) return $xpath;
 
-        /**
-         * Add user: on a successful add, persist the posted flag; render the checkbox above Language
-         */
-        public function hcpp_add_user_xpath( $xpath ) {
-            if ( ! $this->is_admin_context() ) return $xpath;
-            $checked = true;
-            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && $this->valid_post_token() ) {
-                $checked = ! empty( $_POST['magiclink_enforce'] );
-                $user = (string) ( $_POST['v_username'] ?? '' );
-                $added = $xpath->query( "//div[contains(@class,'inline-alert-success')]" )->length > 0;
-                if ( $added && ! empty( $_POST['magiclink_enforce_present'] ) && self::valid_username( $user ) ) {
-                    $this->set_user_flag( $user, $checked );
+            $package = trim( (string) ( $_GET['package'] ?? '' ), "'" );
+            $posted = null;
+            if ( $this->package_post_success( $xpath ) ) {
+                $final = $is_edit
+                    ? trim( (string) ( $_POST['v_package_new'] ?? $package ), "'" )
+                    : trim( (string) ( $_POST['v_package'] ?? '' ), "'" );
+                if ( $is_edit && ! self::valid_package_name( $final ) ) $final = $package;
+                if ( self::valid_package_name( $final ) ) {
+                    $posted = ! empty( $_POST['magiclink_package_enforce'] );
+                    $this->invoke( 'magiclink_package_set', [ $final, $posted ? 'yes' : 'no' ] );
                 }
-                if ( $added ) $checked = true;
+                if ( $is_edit ) $package = $final;
             }
-            return $this->render_user_checkbox( $xpath, $checked );
+
+            if ( $is_edit ) {
+                $checked = $posted !== null ? $posted : ( $package === '' ? true : $this->package_enforced( $package ) );
+            } else {
+                $checked = $posted !== null ? true : $this->posted_package_checked( true );
+            }
+            if ( $posted === null ) $checked = $this->posted_package_checked( $checked );
+            return $this->render_package_checkbox( $xpath, $checked );
         }
 
         /**
-         * Save the edit user page's checkbox once per request
+         * True when the package form was just saved successfully (so the posted checkbox can win).
          */
-        public function process_edit_user_post() {
-            if ( $this->user_flag_processed ) return;
-            $this->user_flag_processed = true;
-            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || empty( $_POST['magiclink_enforce_present'] ) ) return;
-            if ( ! empty( $GLOBALS['read_only'] ) ) return;
-            if ( ! $this->is_admin_context() || ! $this->valid_post_token() ) return;
-            $user = $this->edited_user();
-            if ( $user === ( $_SESSION['ROOT_USER'] ?? '' ) && ( $_SESSION['user'] ?? '' ) !== $user ) return;
-            $state = $this->get_user_state( $user );
-            if ( ! is_array( $state ) || empty( $state['exists'] ) ) return;
-            $this->set_user_flag( $user, ! empty( $_POST['magiclink_enforce'] ) );
+        private function package_post_success( $xpath ) {
+            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) return false;
+            if ( empty( $_POST['magiclink_package_enforce_present'] ) ) return false;
+            if ( ! empty( $GLOBALS['read_only'] ) || ! $this->valid_post_token() ) return false;
+            return $xpath->query( "//div[contains(@class,'inline-alert-success')]" )->length > 0;
         }
 
-        private function render_user_checkbox( $xpath, $checked ) {
-            $target = $xpath->query( "//select[@id='v_language']/parent::div" )->item(0);
+        private function posted_package_checked( $fallback ) {
+            if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) return $fallback;
+            if ( empty( $_POST['magiclink_package_enforce_present'] ) ) return $fallback;
+            return ! empty( $_POST['magiclink_package_enforce'] );
+        }
+
+        private function render_package_checkbox( $xpath, $checked ) {
+            $target = $xpath->query( "//details[@id='web-options']/div[contains(@class,'collapse-content')]" )->item(0);
             if ( ! $target ) return $xpath;
-            $html = '<div class="form-check u-mb10" x-cloak x-show="!loginDisabled" id="magiclink-enforce">'
-                . '<input type="hidden" name="magiclink_enforce_present" value="1">'
-                . '<input class="form-check-input" type="checkbox" name="magiclink_enforce" id="magiclink_enforce" value="yes"'
+            $html = '<div class="form-check u-mb10" id="magiclink-package-enforce">'
+                . '<input type="hidden" name="magiclink_package_enforce_present" value="1">'
+                . '<input class="form-check-input" type="checkbox" name="magiclink_package_enforce" id="magiclink_package_enforce" value="yes"'
                 . ( $checked ? ' checked' : '' ) . '>'
-                . '<label for="magiclink_enforce">Enforce require secret Magic Link</label>'
+                . '<label for="magiclink_package_enforce">Enforce secret Magic Link</label>'
                 . '</div>';
-            $this->insert_before( $xpath, $target, $html );
+            $frag = $this->fragment( $xpath, $html );
+            $webscale = $xpath->query( "//input[@id='webscale_package_enforce']/ancestor::div[contains(@class,'form-check')][1]" )->item(0);
+            if ( $webscale && $webscale->parentNode ) {
+                $webscale->parentNode->insertBefore( $frag, $webscale->nextSibling );
+            } else {
+                $target->appendChild( $frag );
+            }
             return $xpath;
         }
 
         /**
-         * Clean up the per-user enforce flag when the user is deleted
+         * Remember the package being written by v-add-user-package (Hestia rewrites .pkg without our key).
+         */
+        public function v_add_user_package( $args ) {
+            $this->pending_package = null;
+            if ( $this->is_root() && is_array( $args ) ) {
+                $package = (string) ( $args[1] ?? '' );
+                if ( self::valid_package_name( $package ) ) {
+                    $this->pending_package = [
+                        'package' => $package,
+                        'existing' => $this->package_enforced( $package ),
+                    ];
+                }
+            }
+            return $args;
+        }
+
+        /**
+         * After Hestia writes the package file, restore our key: preserve the old setting on edit,
+         * or default to on for a newly created package. The Edit/Add Package screen's checkbox is
+         * applied afterwards by hcpp_all_xpath() in the web request.
+         */
+        public function v_add_user_package_output( $output ) {
+            if ( $this->pending_package === null ) return $output;
+            $pending = $this->pending_package;
+            $this->pending_package = null;
+            if ( ! $this->is_root() || ! is_array( $pending ) ) return $output;
+            if ( preg_match( '/^\s*Error:/m', (string) $output ) ) return $output;
+            $package = (string) ( $pending['package'] ?? '' );
+            $this->set_package_enforced( $package, ! empty( $pending['existing'] ) );
+            return $output;
+        }
+
+        /**
+         * Clean up the legacy per-user enforce flag when the user is deleted
          */
         public function v_delete_user( $args ) {
             $user = preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[0] ?? '' );
@@ -652,45 +738,31 @@
                 $this->queue_magiclink_edits( $username, $domain );
             }
 
-            // Read per-user enforce flag (default enforced)
+            // Read user enforcement from the user's HestiaCP package (default enforced)
             if ( $args[0] == 'magiclink_user_state' ) {
                 $user = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
                 if ( $user == '' || ! preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user ) ) {
-                    echo json_encode( [ 'exists' => false, 'enforce' => true ] );
+                    echo json_encode( [ 'ok' => false, 'exists' => false, 'enforce' => true ] );
                     return $args;
                 }
-                $exists = is_dir( "/usr/local/hestia/data/users/$user" );
-                $flag = "{$this->magiclink_folder}/users/$user";
-                $enforce = true;
-                if ( file_exists( $flag ) ) {
-                    $enforce = trim( file_get_contents( $flag ) ) !== '0';
-                }
-                echo json_encode( [ 'exists' => $exists, 'enforce' => $enforce ] );
+                $info = json_decode( trim( (string) shell_exec( '/usr/local/hestia/bin/v-list-user ' . escapeshellarg( $user ) . ' json 2>/dev/null' ) ), true );
+                $exists = is_array( $info ) && isset( $info[ $user ] );
+                $package = $exists ? (string) ( $info[ $user ]['PACKAGE'] ?? '' ) : '';
+                $enforce = $exists && $this->package_enforced( $package );
+                echo json_encode( [ 'ok' => true, 'user' => $user, 'exists' => $exists, 'package' => $package, 'enforce' => $enforce ] );
                 return $args;
             }
 
-            // Set per-user enforce flag
-            if ( $args[0] == 'magiclink_user_set' ) {
-                $user = isset( $args[1] ) ? preg_replace( "/[^a-zA-Z0-9-_]+/", "", $args[1] ) : '';
-                $value = isset( $args[2] ) ? strtolower( trim( $args[2] ) ) : '';
-                if ( $user == '' || ! preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,28}[A-Za-z0-9]$/', $user )
-                    || ! is_dir( "/usr/local/hestia/data/users/$user" ) ) {
+            // Set the package's MAGICLINK_ENFORCE value
+            if ( $args[0] == 'magiclink_package_set' ) {
+                $package = isset( $args[1] ) ? trim( (string) $args[1] ) : '';
+                $value = isset( $args[2] ) ? strtolower( trim( (string) $args[2] ) ) : '';
+                if ( ! self::valid_package_name( $package ) ) {
                     echo json_encode( [ 'ok' => false ] );
                     return $args;
                 }
-                if ( ! file_exists( $this->magiclink_folder ) ) {
-                    mkdir( $this->magiclink_folder, 0700, true );
-                }
-                $dir = "{$this->magiclink_folder}/users";
-                if ( ! file_exists( $dir ) ) {
-                    mkdir( $dir, 0700, true );
-                }
-                $flag = "$dir/$user";
-                file_put_contents( $flag, in_array( $value, [ '1', 'yes', 'true', 'on' ], true ) ? '1' : '0' );
-                chown( $flag, 'root' );
-                chgrp( $flag, 'root' );
-                chmod( $flag, 0600 );
-                echo json_encode( [ 'ok' => true ] );
+                $enable = ! in_array( $value, [ 'no', '0', 'false', 'off' ], true );
+                echo json_encode( [ 'ok' => $this->set_package_enforced( $package, $enable ) ] );
                 return $args;
             }
 

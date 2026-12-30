@@ -1,0 +1,20 @@
+#!/bin/bash
+#
+# HCPP-MagicLink install script
+#
+# Package enforcement defaults: every existing HestiaCP package gets MagicLink enforcement
+# turned on. The flag lives in the package's own .pkg file (MAGICLINK_ENFORCE='yes'|'no');
+# missing values also default to on, and new packages are handled by the plugin's
+# v-add-user-package hooks.
+#
+set -euo pipefail
+
+PACKAGES_DIR=/usr/local/hestia/data/packages
+if [[ -d "$PACKAGES_DIR" ]]; then
+    for pkg in "$PACKAGES_DIR"/*.pkg; do
+        [[ -f "$pkg" ]] || continue
+        if ! grep -q '^MAGICLINK_ENFORCE=' "$pkg"; then
+            printf "MAGICLINK_ENFORCE='yes'\n" >> "$pkg"
+        fi
+    done
+fi

@@ -10,3 +10,4 @@
 // Register the install and uninstall scripts
 global $hcpp;
 require_once( dirname(__FILE__) . '/magiclink.php' );
+$hcpp->register_install_script( dirname(__FILE__) . '/install' );
